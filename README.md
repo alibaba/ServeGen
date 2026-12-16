@@ -44,6 +44,11 @@ rate_fn = {0: 100.0, 600: 150.0}  # requests per second
 requests = generate_workload(pool, rate_fn, duration=1200)
 ```
 
+For each populated window, ServeGen converts the aggregate target rate to a
+request count using the window's effective duration. Fractional counts are
+rounded together across clients to preserve the expected total and each
+client's expected share. Pass `seed=` to reproduce the sampled workload.
+
 ### Custom Workloads
 
 ```python
