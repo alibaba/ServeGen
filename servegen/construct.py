@@ -126,8 +126,8 @@ def generate_workload(
     Args:
         pool: The client pool or view to generate from
         rate_fn: Dictionary mapping timestamps to target aggregate rates.
-            Fractional request counts are rounded jointly across clients in
-            each window so their expected rates are preserved.
+            Fractional request counts are rounded jointly across shuffled
+            active clients in each window so their expected rates are preserved.
         duration: Total duration in seconds.
         seed: Optional random seed for reproducibility
         
@@ -177,8 +177,9 @@ def generate_workload(
         if not active:
             continue
 
-        cumulative = np.cumsum([w.rate for w in active])
         target_count = target_aggregate_rate * active[0].window_size
+        rng.shuffle(active)
+        cumulative = np.cumsum([w.rate for w in active])
         # A shared random offset rounds the total once without biasing client shares.
         boundaries = np.floor(cumulative / cumulative[-1] * target_count + rng.random())
         counts = np.diff(boundaries, prepend=0).astype(int)

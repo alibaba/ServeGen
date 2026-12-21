@@ -142,6 +142,26 @@ def test_generate_workload_keeps_sparse_client_arrivals(client_count, rate, expe
     assert observed_counts == expected_counts
 
 
+def test_generate_workload_does_not_select_clients_by_position_parity():
+    pool = ClientPool.from_clients(
+        Category.LANGUAGE,
+        "alternating",
+        [
+            Client(
+                client_id=i,
+                trace={0: {"rate": 1.0, "cv": 1.0, "pat": ("Gamma", (1.0, 1.0))}},
+                dataset={0: {"input_tokens": [0.0, 1.0] if i % 2 else [1.0, 0.0]}},
+            )
+            for i in range(200)
+        ],
+    )
+    for seed in range(5):
+        requests = generate_workload(pool, {0: 1.0}, duration=100, seed=seed)
+        assert len(requests) == 100
+        assert {request.data["input_tokens"] for request in requests} == {0, 1}
+        assert requests == generate_workload(pool, {0: 1.0}, duration=100, seed=seed)
+
+
 def test_generate_workload_with_view(mock_client_pool):
     """Test workload generation with a ClientPoolView."""
     # Create a view for the first window only
