@@ -111,6 +111,57 @@ def test_generate_workload_invalid_rate_fn(mock_client_pool):
     with pytest.raises(ValueError, match="Rate function timestamps don't match pool timestamps"):
         generate_workload(mock_client_pool, {0: 8.0, 300: 8.0}, duration=1200)
 
+@pytest.mark.parametrize(
+    "client_count, rate, expected_counts",
+    [(1, 0.01, {1}), (10, 0.025, {2, 3}), (200, 1.0, {100})],
+)
+def test_generate_workload_keeps_sparse_client_arrivals(client_count, rate, expected_counts):
+    pool = ClientPool.from_clients(
+        Category.LANGUAGE,
+        "sparse",
+        [
+            Client(
+                client_id=i,
+                trace={
+                    0: {
+                        "rate": 1.0,
+                        "cv": 1.0,
+                        "pat": (("Gamma", "Weibull")[i % 2], (1.0, 1.0)),
+                    }
+                },
+                dataset={0: {"input_tokens": [0.0, 1.0], "output_tokens": [0.0, 1.0]}},
+            )
+            for i in range(client_count)
+        ],
+    )
+    observed_counts = set()
+    for seed in range(20):
+        requests = generate_workload(pool, {0: rate}, duration=100, seed=seed)
+        observed_counts.add(len(requests))
+        assert all(0 <= request.timestamp < 100 for request in requests)
+    assert observed_counts == expected_counts
+
+
+def test_generate_workload_does_not_select_clients_by_position_parity():
+    pool = ClientPool.from_clients(
+        Category.LANGUAGE,
+        "alternating",
+        [
+            Client(
+                client_id=i,
+                trace={0: {"rate": 1.0, "cv": 1.0, "pat": ("Gamma", (1.0, 1.0))}},
+                dataset={0: {"input_tokens": [0.0, 1.0] if i % 2 else [1.0, 0.0]}},
+            )
+            for i in range(200)
+        ],
+    )
+    for seed in range(5):
+        requests = generate_workload(pool, {0: 1.0}, duration=100, seed=seed)
+        assert len(requests) == 100
+        assert {request.data["input_tokens"] for request in requests} == {0, 1}
+        assert requests == generate_workload(pool, {0: 1.0}, duration=100, seed=seed)
+
+
 def test_generate_workload_with_view(mock_client_pool):
     """Test workload generation with a ClientPoolView."""
     # Create a view for the first window only

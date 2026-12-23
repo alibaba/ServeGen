@@ -11,43 +11,20 @@ class Request:
     timestamp: float  # Absolute timestamp
     data: Dict[str, int]  # field_name -> value
 
-def _sample_iats(window: ClientWindow, target_rate: float, rng: np.random.RandomState) -> np.ndarray:
-    """Sample inter-arrival times for a window based on its pattern and target rate.
-    
-    Args:
-        window: The client window containing pattern information
-        target_rate: The target rate to scale the IATs to
-        rng: Random number generator
-        
-    Returns:
-        Array of inter-arrival times
-    """
-    if window.rate is None or window.cv is None or window.arrival_pat is None:
-        return np.array([])
-    
-    # Calculate how many requests to generate
-    window_duration = window.window_size
-    expected_requests = target_rate * window_duration
-    n_requests = int(np.ceil(expected_requests))
-    
-    # Get the pattern parameters
+def _sample_offsets(window: ClientWindow, count: int, rng: np.random.RandomState) -> np.ndarray:
+    """Sample request offsets inside the client's half-open window."""
     pat_name, (shape, scale) = window.arrival_pat
-    
-    # Sample IATs based on the pattern
+
+    # Reserve one gap between the last request and the window boundary.
     if pat_name == "Gamma":
-        iats = stats.gamma.rvs(a=shape, loc=0, scale=scale, size=n_requests, random_state=rng)
-       
+        iats = stats.gamma.rvs(a=shape, loc=0, scale=scale, size=count + 1, random_state=rng)
     elif pat_name == "Weibull":
-        iats = stats.weibull_min.rvs(c=shape, loc=0, scale=scale, size=n_requests, random_state=rng)
+        iats = stats.weibull_min.rvs(c=shape, loc=0, scale=scale, size=count + 1, random_state=rng)
     else:
         raise ValueError(f"Unknown arrival pattern: {pat_name}")
-    
-    # Scale IATs to match target rate
-    if target_rate > 0:
-        scale_factor = window_duration / sum(iats)
-        iats *= scale_factor
-    
-    return iats
+
+    elapsed = np.cumsum(iats)
+    return elapsed[:-1] / elapsed[-1] * window.window_size
 
 def _sample_data_batch(window: ClientWindow, n_samples: int, rng: np.random.RandomState) -> List[Dict[str, Union[int, List[int]]]]:
     """Sample data fields from a window's dataset in batch.
@@ -148,7 +125,9 @@ def generate_workload(
     
     Args:
         pool: The client pool or view to generate from
-        rate_fn: Dictionary mapping timestamps to target aggregate rates
+        rate_fn: Dictionary mapping timestamps to target aggregate rates.
+            Fractional request counts are rounded jointly across shuffled
+            active clients in each window so their expected rates are preserved.
         duration: Total duration in seconds.
         seed: Optional random seed for reproducibility
         
@@ -189,38 +168,32 @@ def generate_workload(
     
     for ts, window_group in windows_by_time.items():
         target_aggregate_rate = rate_fn[ts]
-        
-        # Calculate total rate of all clients in this window
-        total_client_rate = sum(w.rate for w in window_group if w.rate is not None)
-        if total_client_rate == 0:
+        if not np.isfinite(target_aggregate_rate) or target_aggregate_rate < 0:
+            raise ValueError(f"Target rate at {ts} must be finite and non-negative")
+        if target_aggregate_rate == 0:
             continue
-        
-        # Generate requests for each window
-        for window in window_group:
-            if window.rate is None:
+
+        active = [w for w in window_group if w.rate and w.cv is not None and w.arrival_pat is not None]
+        if not active:
+            continue
+
+        target_count = target_aggregate_rate * active[0].window_size
+        rng.shuffle(active)
+        cumulative = np.cumsum([w.rate for w in active])
+        # A shared random offset rounds the total once without biasing client shares.
+        boundaries = np.floor(cumulative / cumulative[-1] * target_count + rng.random())
+        counts = np.diff(boundaries, prepend=0).astype(int)
+
+        for window, count in zip(active, counts):
+            if count == 0:
                 continue
-                
-            # Compute this client's target rate based on their relative contribution
-            client_target_rate = target_aggregate_rate * (window.rate / total_client_rate)
-            
-            # Sample IATs
-            iats = _sample_iats(window, client_target_rate, rng)
-            if len(iats) == 0:
-                continue
-            
-            # Convert IATs to absolute timestamps
-            timestamps = np.cumsum(iats) + ts
-            
-            # Filter timestamps to be within window
-            valid_timestamps = timestamps[timestamps < ts + window.window_size]
-            if len(valid_timestamps) == 0:
-                continue
-            
-            # Sample all data in batch
-            data_samples = _sample_data_batch(window, len(valid_timestamps), rng)
+
+            timestamps = ts + _sample_offsets(window, count, rng)
+            timestamps = np.minimum(timestamps, np.nextafter(ts + window.window_size, ts))
+            data_samples = _sample_data_batch(window, count, rng)
             
             # Generate requests
-            for t, data in zip(valid_timestamps, data_samples):
+            for t, data in zip(timestamps, data_samples):
                 request = Request(
                     request_id=None,
                     timestamp=t,
